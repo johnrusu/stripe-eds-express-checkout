@@ -209,6 +209,15 @@ export const SELECTOR = Object.freeze({
   phoneField: "#phone-field",
   phoneFieldMessage: "#phone-field-message",
   phoneInput: "#phone-input",
+  billingForm: "#billing-form",
+  billingFormMessage: "#billing-form-message",
+  billingFirstname: "#billing-firstname",
+  billingLastname: "#billing-lastname",
+  billingStreet: "#billing-street",
+  billingCity: "#billing-city",
+  billingPostcode: "#billing-postcode",
+  billingCountry: "#billing-country",
+  billingPhone: "#billing-phone",
   orderSuccess: "#order-success",
   orderSuccessMessage: "#order-success-message",
   orderSuccessTitle: "#order-success-title",
@@ -259,6 +268,8 @@ export const TEXT = Object.freeze({
     `Region saved for ${country}. Pay with your wallet again.`,
   phoneRequired:
     "Your wallet did not share a phone number. Please enter it below, then pay with your wallet again.",
+  billingRequired:
+    "Your wallet did not share a billing address. Please enter it below, then pay with your wallet again.",
   totalChanged:
     "The order total changed. Please reopen your wallet and approve the updated total.",
   cartLoaded: "Cart loaded",
@@ -352,6 +363,7 @@ export const LOG = Object.freeze({
   paymentStarted: "payment/started",
   regionRequired: "wallet/region-required",
   phoneRequired: "wallet/phone-required",
+  billingRequired: "wallet/billing-required",
   regionSelected: "wallet/region-selected",
   reauthorizationRequired: "payment/reauthorization-required",
   confirmationTokenCreated: "payment/confirmation-token-created",

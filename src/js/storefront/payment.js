@@ -27,6 +27,7 @@ import {
   getShippingAddress,
   isCompleteBillingAddress,
   isCompleteCommerceAddress,
+  isGuestCheckout,
   refreshCart,
   showOrderSuccess,
 } from "./cart.js";
@@ -43,6 +44,11 @@ import {
   showRegionPicker,
 } from "./regions.js";
 import { getTypedPhone, isPhoneRequired, showPhoneField } from "./phone.js";
+import {
+  getFormBillingPhone,
+  getFormBillingWallet,
+  showBillingForm,
+} from "./billing-form.js";
 import { updateWalletAmount } from "./wallet-groups.js";
 
 /**
@@ -61,9 +67,25 @@ const settledConfirmEvents = new WeakSet();
  */
 const getKnownPhone = () =>
   getTypedPhone() ||
+  getFormBillingPhone() ||
   getShippingAddress()?.telephone ||
   state.cart?.billing_address?.telephone ||
   "";
+
+/**
+ * Whether the confirmation must stop because no billing address can be found:
+ * not from the wallet, the cart, a shipping address, or the billing form. This
+ * happens for a virtual product whose wallet gives no billing address. Nothing
+ * is written to the cart before this check.
+ * @param {Object} event Wallet confirm event.
+ * @returns {boolean}
+ */
+const isBillingMissing = (event) =>
+  !isCompleteBillingAddress() &&
+  !isCompleteWalletAddress(toWalletAddress(event.billingDetails)) &&
+  !isCompleteWalletAddress(toWalletAddress(event.shippingAddress)) &&
+  !isCompleteCommerceAddress(getShippingAddress()) &&
+  !getFormBillingWallet();
 
 /**
  * Whether the confirmation must stop because no phone is known and the store
@@ -86,14 +108,16 @@ const isPhoneMissing = async (event) => {
 
 function toStripeBillingDetails(event) {
   if (event.billingDetails) {
-    const billingWallet = toWalletAddress(event.billingDetails);
+    const formBilling = getFormBillingWallet();
+    const billingWallet = firstCompleteWallet(
+      toWalletAddress(event.billingDetails),
+      formBilling
+    );
     return {
-      name: event.billingDetails.name,
+      name: event.billingDetails.name || formBilling?.name,
       email: event.billingDetails.email || state.cart?.email,
       phone: event.billingDetails.phone || getKnownPhone() || undefined,
-      ...(isCompleteWalletAddress(billingWallet)
-        ? { address: billingWallet.address }
-        : {}),
+      ...(billingWallet ? { address: billingWallet.address } : {}),
     };
   }
 
@@ -130,37 +154,54 @@ async function persistBillingAddress(walletAddress, phone) {
   });
 }
 
-async function synchronizeWalletDetails(event, extraWallets = {}) {
-  const config = getConfig();
+/**
+ * Write the wallet's email, addresses and shipping method to the cart. What the
+ * wallet gives replaces what an earlier attempt left on the cart; a customer
+ * keeps the account email.
+ * @param {Object} event Wallet confirm event.
+ * @param {{shipping?: Object, billing?: Object}} [extraWallets] Addresses from
+ *   the Confirmation Token, used before the event's.
+ * @returns {Promise<Object|null>} The refreshed cart.
+ */
+const synchronizeWalletDetails = async (event, extraWallets = {}) => {
   const billingDetails = event.billingDetails;
-  if (!config.customerToken && !state.cart?.email) {
+  if (isGuestCheckout()) {
     const email = billingDetails?.email;
-    if (!email) {
+    if (!email && !state.cart?.email) {
       throw new Error(TEXT.guestEmailRequired);
     }
-    await commerceGraphql(SET_GUEST_EMAIL, {
-      cartId: state.cartId,
-      email,
-    });
+    if (email && email !== state.cart?.email) {
+      await commerceGraphql(SET_GUEST_EMAIL, {
+        cartId: state.cartId,
+        email,
+      });
+    }
   }
 
-  const shippingWallet = firstCompleteWallet(
+  const isVirtualCart = Boolean(state.cart?.is_virtual);
+  const walletShipping = firstCompleteWallet(
     extraWallets.shipping,
-    toWalletAddress(event.shippingAddress),
-    toWalletAddress(billingDetails)
+    toWalletAddress(event.shippingAddress)
   );
-  const billingWallet = firstCompleteWallet(
+  const walletBilling = firstCompleteWallet(
     extraWallets.billing,
     toWalletAddress(billingDetails),
-    shippingWallet
+    getFormBillingWallet()
   );
+  // The billing address stands in for shipping only on a physical cart that has
+  // no shipping address yet; a virtual cart takes no shipping address.
+  const shippingWallet =
+    walletShipping ||
+    (!isVirtualCart && !isCompleteCommerceAddress(getShippingAddress())
+      ? walletBilling
+      : null);
   const phone =
     billingDetails?.phone ||
     shippingWallet?.phone ||
-    billingWallet?.phone ||
+    walletBilling?.phone ||
     getKnownPhone();
 
-  if (isCompleteWalletAddress(shippingWallet)) {
+  if (!isVirtualCart && shippingWallet) {
     await setShippingAddress(shippingWallet, phone);
   }
 
@@ -175,9 +216,12 @@ async function synchronizeWalletDetails(event, extraWallets = {}) {
     await setShippingMethod(selectedMethod);
   }
 
-  if (!isCompleteBillingAddress()) {
-    if (isCompleteWalletAddress(billingWallet)) {
-      await persistBillingAddress(billingWallet, phone);
+  if (walletBilling) {
+    // Replaces a billing address an earlier attempt left on the cart.
+    await persistBillingAddress(walletBilling, phone);
+  } else if (!isCompleteBillingAddress()) {
+    if (shippingWallet) {
+      await persistBillingAddress(shippingWallet, phone);
     } else if (
       state.walletShippingAddressPersisted ||
       isCompleteCommerceAddress(getShippingAddress())
@@ -190,7 +234,7 @@ async function synchronizeWalletDetails(event, extraWallets = {}) {
   }
 
   return refreshCart({ synchronizeElement: false });
-}
+};
 
 /**
  * Create a PaymentIntent through App Builder `POST {base}/payment-intent`.
@@ -334,7 +378,8 @@ async function runConfirmation(event) {
 
     const missingRegion = await findWalletAddressMissingRegion(
       toWalletAddress(event.shippingAddress),
-      toWalletAddress(event.billingDetails)
+      toWalletAddress(event.billingDetails),
+      getFormBillingWallet()
     );
     if (missingRegion) {
       notifyPaymentFailure(
@@ -343,6 +388,14 @@ async function runConfirmation(event) {
       );
       showRegionPicker(missingRegion);
       log(LOG.regionRequired, { countryCode: missingRegion.countryCode });
+      return false;
+    }
+
+    // The billing form also asks for the phone, so it comes before the phone field.
+    if (isBillingMissing(event)) {
+      notifyPaymentFailure(event);
+      showBillingForm();
+      log(LOG.billingRequired, { expressPaymentType: event.expressPaymentType });
       return false;
     }
 

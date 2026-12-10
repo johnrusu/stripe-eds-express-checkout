@@ -19,6 +19,7 @@ import {
   getCartMoney,
   getStripePaymentMethod,
   isCompleteBillingAddress,
+  isGuestCheckout,
   renderCartSummary,
   shouldCollectShipping,
 } from "./cart.js";
@@ -36,11 +37,18 @@ import {
   WALLET_GROUP_DEFINITIONS,
 } from "./wallet-groups.js";
 
-export function getExpressCheckoutOptions() {
+/**
+ * Build the fields the wallets are asked for. A guest is always asked for the
+ * email and billing address, so they replace any an earlier attempt left on the
+ * cart; a customer keeps the account's.
+ * @returns {Object} Express Checkout Element options.
+ */
+export const getExpressCheckoutOptions = () => {
   const collectShipping = shouldCollectShipping();
+  const guest = isGuestCheckout();
   const options = {
-    billingAddressRequired: !isCompleteBillingAddress(),
-    emailRequired: !state.cart?.email,
+    billingAddressRequired: guest || !isCompleteBillingAddress(),
+    emailRequired: guest || !state.cart?.email,
     phoneNumberRequired: collectShipping,
     shippingAddressRequired: collectShipping,
   };
@@ -51,7 +59,7 @@ export function getExpressCheckoutOptions() {
     setAvailableShippingMethods([]);
   }
   return options;
-}
+};
 
 export function getConfigurationKey() {
   const options = getExpressCheckoutOptions();

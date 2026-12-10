@@ -26,6 +26,15 @@ import {
   synchronizeExpressCheckout,
 } from "./express-checkout.js";
 import { resetPhoneField } from "./phone.js";
+import { resetBillingForm } from "./billing-form.js";
+
+/**
+ * Whether the page checks out as a guest (no customer token). A guest's cart
+ * gets its email and addresses only from wallets, so any already on the cart
+ * were left by an earlier attempt.
+ * @returns {boolean}
+ */
+export const isGuestCheckout = () => !getConfig().customerToken;
 
 export function getStripePaymentMethod(cart = state.cart) {
   return [
@@ -157,6 +166,10 @@ export function shouldCollectShipping(cart = state.cart) {
   if (cart?.is_virtual) {
     return false;
   }
+  // The wallet replaces a shipping address an earlier attempt left on a guest cart.
+  if (isGuestCheckout()) {
+    return true;
+  }
   return !(
     isCompleteCommerceAddress(getShippingAddress(cart)) &&
     getSelectedShippingMethod(cart)
@@ -252,6 +265,7 @@ export function clearCartSession() {
   hideExpressCheckout();
   hideOrderSuccess();
   resetPhoneField();
+  resetBillingForm();
   setBadge(dom.cartStatus, TEXT.noCart);
   renderCartSummary();
 }
