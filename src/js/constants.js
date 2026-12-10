@@ -78,6 +78,34 @@ export const STRIPE = Object.freeze({
     INVALID_SHIPPING_ADDRESS: "invalid_shipping_address",
     INVALID_PAYMENT_DATA: "invalid_payment_data",
   }),
+  // Keys of the Express Checkout Element `paymentMethods` option.
+  WALLET_METHOD: Object.freeze({
+    AMAZON_PAY: "amazonPay",
+    APPLE_PAY: "applePay",
+    GOOGLE_PAY: "googlePay",
+    KLARNA: "klarna",
+    LINK: "link",
+    PAYPAL: "paypal",
+  }),
+  // Values of the `paymentMethods` option: offer the wallet when eligible, or never.
+  WALLET_METHOD_MODE: Object.freeze({
+    AUTO: "auto",
+    NEVER: "never",
+  }),
+});
+
+// The wallets are split over two Express Checkout Elements, because PayPal
+// cannot give a phone number and Stripe hides the PayPal button when the
+// element asks for one. Every other wallet is asked for the phone.
+export const WALLET_GROUP = Object.freeze({
+  MAIN: "main",
+  PAYPAL: "paypal",
+});
+
+// Address form whose telephone attribute tells whether the store requires a phone.
+export const PHONE_REQUIREMENT = Object.freeze({
+  ADDRESS_FORM_CODE: "customer_register_address",
+  TELEPHONE_ATTRIBUTE: "telephone",
 });
 
 export const RUNTIME_PATH = Object.freeze({
@@ -177,6 +205,10 @@ export const SELECTOR = Object.freeze({
   log: "#storefront-log",
   paymentContent: "#payment-content",
   paymentStatus: "#payment-status",
+  paypalWallet: "#express-checkout-paypal-element",
+  phoneField: "#phone-field",
+  phoneFieldMessage: "#phone-field-message",
+  phoneInput: "#phone-input",
   orderSuccess: "#order-success",
   orderSuccessMessage: "#order-success-message",
   orderSuccessTitle: "#order-success-title",
@@ -225,6 +257,10 @@ export const TEXT = Object.freeze({
     `Your wallet did not send a region for ${country}. Choose it below, then pay with your wallet again.`,
   regionSaved: (country) =>
     `Region saved for ${country}. Pay with your wallet again.`,
+  phoneRequired:
+    "Your wallet did not share a phone number. Please enter it below, then pay with your wallet again.",
+  totalChanged:
+    "The order total changed. Please reopen your wallet and approve the updated total.",
   cartLoaded: "Cart loaded",
   cartMissing: "Create or load a cart first.",
   connected: "Connected",
@@ -299,6 +335,8 @@ export const CONSOLE = Object.freeze({
   previewWalletAmountFailed: "Unable to preview the wallet shipping amount.",
   confirmationFailed: "Standalone Express Checkout confirmation failed.",
   expressCheckoutLoadFailed: "Stripe Express Checkout Element failed to load.",
+  phoneSettingFailed:
+    "Unable to read whether the store requires a phone number.",
 });
 
 export const LOG = Object.freeze({
@@ -313,6 +351,7 @@ export const LOG = Object.freeze({
   paymentMethodGenericFallback: "commerce/payment-method-generic-fallback",
   paymentStarted: "payment/started",
   regionRequired: "wallet/region-required",
+  phoneRequired: "wallet/phone-required",
   regionSelected: "wallet/region-selected",
   reauthorizationRequired: "payment/reauthorization-required",
   confirmationTokenCreated: "payment/confirmation-token-created",
@@ -572,6 +611,15 @@ export const GET_COUNTRY_REGIONS = `
     country(id: $countryCode) {
       id
       available_regions { id code name }
+    }
+  }
+`;
+
+// Address form attributes; `is_required` of `telephone` is the store's phone setting.
+export const GET_ADDRESS_FORM_ATTRIBUTES = `
+  query GetAddressFormAttributes($formCode: String!) {
+    attributesForm(formCode: $formCode) {
+      items { code is_required }
     }
   }
 `;

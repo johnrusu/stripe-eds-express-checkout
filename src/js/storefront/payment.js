@@ -15,7 +15,7 @@ import {
   SUPPORTED_PAYMENT_STATUSES,
   TEXT,
 } from "../constants.js";
-import { notifyError, notifySuccess } from "../notifications.js";
+import { notifyError, notifySuccess, notifyWarning } from "../notifications.js";
 import { dom } from "./dom.js";
 import { state } from "./state.js";
 import { log, setBadge } from "./logging.js";
@@ -42,6 +42,47 @@ import {
   findWalletAddressMissingRegion,
   showRegionPicker,
 } from "./regions.js";
+import { getTypedPhone, isPhoneRequired, showPhoneField } from "./phone.js";
+import { updateWalletAmount } from "./wallet-groups.js";
+
+/**
+ * Confirm events Stripe no longer accepts `paymentFailed()` for: their payment
+ * was submitted (a Confirmation Token exists), or they were already reported as
+ * failed. Stripe allows one `paymentFailed()` call per confirm event, and none
+ * after the payment was submitted.
+ * @type {WeakSet<Object>}
+ */
+const settledConfirmEvents = new WeakSet();
+
+/**
+ * Read the phone known for this attempt when the wallet gave none: typed by the
+ * shopper in the phone field, or already on the cart.
+ * @returns {string}
+ */
+const getKnownPhone = () =>
+  getTypedPhone() ||
+  getShippingAddress()?.telephone ||
+  state.cart?.billing_address?.telephone ||
+  "";
+
+/**
+ * Whether the confirmation must stop because no phone is known and the store
+ * requires one. Only checked when wallet addresses are about to be written to
+ * the cart; nothing is written before this check.
+ * @param {Object} event Wallet confirm event.
+ * @returns {Promise<boolean>}
+ */
+const isPhoneMissing = async (event) => {
+  if (
+    !cartNeedsWalletAddresses() ||
+    event.billingDetails?.phone ||
+    toWalletAddress(event.shippingAddress)?.phone ||
+    getKnownPhone()
+  ) {
+    return false;
+  }
+  return isPhoneRequired();
+};
 
 function toStripeBillingDetails(event) {
   if (event.billingDetails) {
@@ -49,7 +90,7 @@ function toStripeBillingDetails(event) {
     return {
       name: event.billingDetails.name,
       email: event.billingDetails.email || state.cart?.email,
-      phone: event.billingDetails.phone,
+      phone: event.billingDetails.phone || getKnownPhone() || undefined,
       ...(isCompleteWalletAddress(billingWallet)
         ? { address: billingWallet.address }
         : {}),
@@ -114,7 +155,10 @@ async function synchronizeWalletDetails(event, extraWallets = {}) {
     shippingWallet
   );
   const phone =
-    billingDetails?.phone || shippingWallet?.phone || billingWallet?.phone;
+    billingDetails?.phone ||
+    shippingWallet?.phone ||
+    billingWallet?.phone ||
+    getKnownPhone();
 
   if (isCompleteWalletAddress(shippingWallet)) {
     await setShippingAddress(shippingWallet, phone);
@@ -200,24 +244,41 @@ async function persistPaymentMethod(clientSecret) {
   }
 }
 
-function notifyPaymentFailure(
+/**
+ * Report a failure to the wallet while Stripe still accepts it: before the
+ * payment was submitted, and once per confirm event. After that, the page's own
+ * status and notification are the only report.
+ * @param {Object} event Wallet confirm event.
+ * @param {string} [reason] Stripe payment failure reason.
+ */
+const notifyPaymentFailure = (
   event,
   reason = STRIPE.PAYMENT_FAILED_REASON.FAIL
-) {
-  if (typeof event.paymentFailed === "function") {
-    event.paymentFailed({ reason });
+) => {
+  if (
+    typeof event?.paymentFailed !== "function" ||
+    settledConfirmEvents.has(event)
+  ) {
+    return;
   }
-}
+  settledConfirmEvents.add(event);
+  event.paymentFailed({ reason });
+};
 
-async function syncAmountAfterWalletUpdate(event) {
+/**
+ * Stop the payment when the refreshed cart total differs from the amount the
+ * shopper approved, and set the new total on the wallets for the next attempt.
+ * @param {Object} event Wallet confirm event.
+ * @returns {Promise<boolean>} False when the shopper must approve again.
+ */
+const syncAmountAfterWalletUpdate = async (event) => {
   const synchronizedMoney = getCartMoney();
   if (
     synchronizedMoney.currency !== state.currentCurrency ||
     synchronizedMoney.amount !== state.currentAmount
   ) {
     if (synchronizedMoney.currency === state.currentCurrency) {
-      await state.elements.update({ amount: synchronizedMoney.amount });
-      state.currentAmount = synchronizedMoney.amount;
+      await updateWalletAmount(synchronizedMoney.amount);
     }
     state.walletReauthorizationRequired = true;
     notifyPaymentFailure(
@@ -225,11 +286,12 @@ async function syncAmountAfterWalletUpdate(event) {
       STRIPE.PAYMENT_FAILED_REASON.INVALID_SHIPPING_ADDRESS
     );
     setBadge(dom.paymentStatus, TEXT.ready, BADGE_STATE.SUCCESS);
+    notifyWarning(TEXT.totalChanged);
     log(LOG.reauthorizationRequired, synchronizedMoney);
     return false;
   }
   return true;
-}
+};
 
 async function placeOrder() {
   const data = await commerceGraphql(PLACE_ORDER, { cartId: state.cartId });
@@ -284,12 +346,17 @@ async function runConfirmation(event) {
       return false;
     }
 
-    await synchronizeWalletDetails(event);
-    if (!(await syncAmountAfterWalletUpdate(event))) {
+    if (await isPhoneMissing(event)) {
+      notifyPaymentFailure(event);
+      showPhoneField();
+      log(LOG.phoneRequired, { expressPaymentType: event.expressPaymentType });
       return false;
     }
 
-    const submitResult = await state.elements.submit();
+    // The Confirmation Token is created before any cart write: Link stops
+    // answering createConfirmationToken when it is requested about nine seconds
+    // after Pay, and the cart writes can take that long.
+    const submitResult = await state.activeElements.submit();
     if (submitResult?.error) {
       notifyPaymentFailure(
         event,
@@ -304,7 +371,7 @@ async function runConfirmation(event) {
       toWalletAddress(event.billingDetails)
     );
     const confirmationTokenResult = await state.stripe.createConfirmationToken({
-      elements: state.elements,
+      elements: state.activeElements,
       params: {
         ...(billingDetails
           ? { payment_method_data: { billing_details: billingDetails } }
@@ -314,7 +381,10 @@ async function runConfirmation(event) {
               shipping: {
                 name: shippingWallet.name,
                 phone:
-                  event.billingDetails?.phone || shippingWallet.phone || null,
+                  event.billingDetails?.phone ||
+                  shippingWallet.phone ||
+                  getKnownPhone() ||
+                  null,
                 address: shippingWallet.address,
               },
             }
@@ -335,6 +405,8 @@ async function runConfirmation(event) {
       );
     }
 
+    // The payment is submitted: Stripe refuses a later paymentFailed() for this event.
+    settledConfirmEvents.add(event);
     const confirmationToken = confirmationTokenResult.confirmationToken;
     const confirmationTokenId = confirmationToken.id;
     log(LOG.confirmationTokenCreated, {
@@ -343,6 +415,11 @@ async function runConfirmation(event) {
         toWalletAddress(confirmationToken.shipping)
       ),
     });
+
+    await synchronizeWalletDetails(event);
+    if (!(await syncAmountAfterWalletUpdate(event))) {
+      return false;
+    }
 
     if (cartNeedsWalletAddresses()) {
       await synchronizeWalletDetails(event, {

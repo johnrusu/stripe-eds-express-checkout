@@ -6,7 +6,6 @@ import {
   CONSOLE,
   CSS_CLASS,
   LOG,
-  SELECTOR,
   STRIPE,
   STRIPE_API_VERSION_OPTION,
   STRIPE_API_VERSION_REFUSED_PATTERN,
@@ -31,6 +30,11 @@ import {
   setAvailableShippingMethods,
 } from "./shipping.js";
 import { handleConfirm } from "./payment.js";
+import {
+  hasMountedWallets,
+  updateWalletAmount,
+  WALLET_GROUP_DEFINITIONS,
+} from "./wallet-groups.js";
 
 export function getExpressCheckoutOptions() {
   const collectShipping = shouldCollectShipping();
@@ -77,45 +81,82 @@ export async function fetchInitParams() {
   return data;
 }
 
-export function destroyExpressCheckout() {
-  if (state.expressCheckoutElement) {
+export const destroyExpressCheckout = () => {
+  state.walletGroups.forEach((group) => {
     try {
-      state.expressCheckoutElement.destroy();
+      group.element.destroy();
     } catch (error) {
       console.warn(CONSOLE.destroyExpressCheckoutFailed, error);
     }
-  }
+  });
+  state.activeElements = null;
   state.configurationKey = null;
   state.currentAmount = null;
   state.currentCurrency = null;
   state.currentShippingRates = [];
   state.elementLoadFailed = false;
-  state.elements = null;
-  state.expressCheckoutElement = null;
   state.initParams = null;
   state.pendingShippingMethod = null;
   state.shippingMethodsByRateId = new Map();
   state.stripe = null;
+  state.walletGroups = [];
   state.walletReauthorizationRequired = false;
   state.walletShippingAddressPersisted = false;
-}
+};
 
-export function hideExpressCheckout(message = null) {
+/**
+ * Dim or restore the wallet containers while the elements load.
+ * @param {boolean} loading Whether the elements are loading.
+ */
+const setWalletsLoading = (loading) => {
+  [dom.wallet, dom.paypalWallet].forEach((container) =>
+    container.classList.toggle(CSS_CLASS.OPACITY_25, loading)
+  );
+};
+
+export const hideExpressCheckout = (message = null) => {
   dom.expressCheckoutSection.classList.add(CSS_CLASS.HIDDEN);
-  dom.wallet.classList.remove(CSS_CLASS.OPACITY_25);
+  setWalletsLoading(false);
   if (message) {
     setBadge(dom.paymentStatus, message, BADGE_STATE.ERROR);
   }
-}
+};
 
-export function showExpressCheckout() {
+export const showExpressCheckout = () => {
   if (state.elementLoadFailed) {
     return;
   }
   dom.expressCheckoutSection.classList.remove(CSS_CLASS.HIDDEN);
-  dom.wallet.classList.remove(CSS_CLASS.OPACITY_25);
+  setWalletsLoading(false);
   setBadge(dom.paymentStatus, TEXT.ready, BADGE_STATE.SUCCESS);
-}
+};
+
+/**
+ * Show the section when at least one wallet group offers a wallet. Hide it with
+ * the "no wallet" message once every group has reported and none offers one.
+ */
+const syncWalletAvailability = () => {
+  if (state.walletGroups.some((group) => group.available)) {
+    showExpressCheckout();
+    return;
+  }
+  if (state.walletGroups.every((group) => group.reported)) {
+    log(LOG.walletUnavailable, { reason: TEXT.walletUnavailable });
+    hideExpressCheckout(TEXT.walletUnavailable);
+  }
+};
+
+/**
+ * Record what a wallet group reported and show or hide its container.
+ * @param {Object} group Mounted wallet group.
+ * @param {boolean} available Whether the group offers at least one wallet.
+ */
+const setGroupAvailability = (group, available) => {
+  group.reported = true;
+  group.available = available;
+  group.container.hidden = !available;
+  syncWalletAvailability();
+};
 
 export function setCheckoutBlocked(blocked) {
   dom.blocker.hidden = !blocked;
@@ -134,8 +175,16 @@ export function handleModalDismissed() {
   }
 }
 
-function registerExpressCheckoutHandlers() {
-  state.expressCheckoutElement.on(STRIPE.EVENT.CLICK, (event) => {
+/**
+ * Register the wallet events of one group. The group's Elements instance
+ * becomes the active one on click and confirm, so the payment is submitted
+ * from the element the shopper used.
+ * @param {Object} group Mounted wallet group.
+ */
+const registerExpressCheckoutHandlers = (group) => {
+  const { element } = group;
+  element.on(STRIPE.EVENT.CLICK, (event) => {
+    state.activeElements = group.elements;
     state.modalOpen = true;
     state.walletReauthorizationRequired = false;
     setCheckoutBlocked(true);
@@ -160,54 +209,49 @@ function registerExpressCheckoutHandlers() {
         resolveClick();
       });
   });
-  state.expressCheckoutElement.on(STRIPE.EVENT.CONFIRM, handleConfirm);
-  state.expressCheckoutElement.on(
-    STRIPE.EVENT.SHIPPING_ADDRESS_CHANGE,
-    handleShippingAddressChange
-  );
-  state.expressCheckoutElement.on(
-    STRIPE.EVENT.SHIPPING_RATE_CHANGE,
-    handleShippingRateChange
-  );
-  state.expressCheckoutElement.on(STRIPE.EVENT.CANCEL, handleModalDismissed);
-  state.expressCheckoutElement.on(STRIPE.EVENT.ESCAPE, handleModalDismissed);
-  state.expressCheckoutElement.on(STRIPE.EVENT.LOAD_ERROR, (event) => {
+  element.on(STRIPE.EVENT.CONFIRM, (event) => {
+    state.activeElements = group.elements;
+    return handleConfirm(event);
+  });
+  element.on(STRIPE.EVENT.SHIPPING_ADDRESS_CHANGE, handleShippingAddressChange);
+  element.on(STRIPE.EVENT.SHIPPING_RATE_CHANGE, handleShippingRateChange);
+  element.on(STRIPE.EVENT.CANCEL, handleModalDismissed);
+  element.on(STRIPE.EVENT.ESCAPE, handleModalDismissed);
+  element.on(STRIPE.EVENT.LOAD_ERROR, (event) => {
     console.warn(CONSOLE.expressCheckoutLoadFailed, event.error);
-    state.elementLoadFailed = true;
+    group.loadFailed = true;
     log(LOG.walletLoadError, {
+      group: group.key,
       message: event.error?.message,
       type: event.error?.type,
       code: event.error?.code,
     });
     handleModalDismissed();
-    hideExpressCheckout();
+    setGroupAvailability(group, false);
+    if (state.walletGroups.every((candidate) => candidate.loadFailed)) {
+      state.elementLoadFailed = true;
+      hideExpressCheckout();
+    }
   });
-  state.expressCheckoutElement.on(STRIPE.EVENT.READY, (event) => {
+  element.on(STRIPE.EVENT.READY, (event) => {
     if (event.availablePaymentMethods) {
       log(LOG.walletReady, {
+        group: group.key,
         availablePaymentMethods: event.availablePaymentMethods,
       });
-      showExpressCheckout();
-    } else {
-      log(LOG.walletUnavailable, { reason: TEXT.walletUnavailable });
-      hideExpressCheckout(TEXT.walletUnavailable);
     }
+    setGroupAvailability(group, Boolean(event.availablePaymentMethods));
   });
-  state.expressCheckoutElement.on(
-    STRIPE.EVENT.AVAILABLE_PAYMENT_METHODS_CHANGE,
-    (event) => {
-      if (event.paymentMethods) {
-        log(LOG.walletPaymentMethodsChanged, {
-          paymentMethods: event.paymentMethods,
-        });
-        showExpressCheckout();
-      } else {
-        log(LOG.walletUnavailable, { reason: TEXT.walletUnavailable });
-        hideExpressCheckout(TEXT.walletUnavailable);
-      }
+  element.on(STRIPE.EVENT.AVAILABLE_PAYMENT_METHODS_CHANGE, (event) => {
+    if (event.paymentMethods) {
+      log(LOG.walletPaymentMethodsChanged, {
+        group: group.key,
+        paymentMethods: event.paymentMethods,
+      });
     }
-  );
-}
+    setGroupAvailability(group, Boolean(event.paymentMethods));
+  });
+};
 
 /**
  * Create the Stripe instance from the init-params options. Newer Stripe.js
@@ -240,7 +284,7 @@ export async function mountExpressCheckout() {
   }
 
   destroyExpressCheckout();
-  dom.wallet.classList.add(CSS_CLASS.OPACITY_25);
+  setWalletsLoading(true);
   dom.expressCheckoutSection.classList.remove(CSS_CLASS.HIDDEN);
   setBadge(dom.paymentStatus, TEXT.loading, BADGE_STATE.LOADING);
 
@@ -274,13 +318,27 @@ export async function mountExpressCheckout() {
     };
     state.currentAmount = money.amount;
     state.currentCurrency = money.currency;
-    state.elements = state.stripe.elements(elementsOptions);
-    state.expressCheckoutElement = state.elements.create(
-      STRIPE.ELEMENT_TYPE,
-      getExpressCheckoutOptions()
-    );
-    registerExpressCheckoutHandlers();
-    state.expressCheckoutElement.mount(SELECTOR.wallet);
+    const options = getExpressCheckoutOptions();
+    // Stripe allows one Express Checkout Element per Elements instance.
+    state.walletGroups = WALLET_GROUP_DEFINITIONS.map((definition) => {
+      const elements = state.stripe.elements(elementsOptions);
+      return {
+        key: definition.key,
+        container: document.querySelector(definition.selector),
+        elements,
+        element: elements.create(
+          STRIPE.ELEMENT_TYPE,
+          definition.getOptions(options)
+        ),
+        available: false,
+        loadFailed: false,
+        reported: false,
+      };
+    });
+    state.walletGroups.forEach((group) => {
+      registerExpressCheckoutHandlers(group);
+      group.element.mount(group.container);
+    });
     state.configurationKey = getConfigurationKey();
     renderCartSummary();
     log(LOG.stripeMounted, elementsOptions);
@@ -300,7 +358,7 @@ export async function synchronizeExpressCheckout() {
     hideExpressCheckout();
     return;
   }
-  if (!state.expressCheckoutElement) {
+  if (!hasMountedWallets()) {
     await mountExpressCheckout();
     return;
   }
@@ -313,7 +371,6 @@ export async function synchronizeExpressCheckout() {
   ) {
     await mountExpressCheckout();
   } else if (money.amount !== state.currentAmount) {
-    await state.elements.update({ amount: money.amount });
-    state.currentAmount = money.amount;
+    await updateWalletAmount(money.amount);
   }
 }

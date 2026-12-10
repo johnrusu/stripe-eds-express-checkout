@@ -25,6 +25,7 @@ import {
   hideExpressCheckout,
   synchronizeExpressCheckout,
 } from "./express-checkout.js";
+import { resetPhoneField } from "./phone.js";
 
 export function getStripePaymentMethod(cart = state.cart) {
   return [
@@ -250,6 +251,7 @@ export function clearCartSession() {
   destroyExpressCheckout();
   hideExpressCheckout();
   hideOrderSuccess();
+  resetPhoneField();
   setBadge(dom.cartStatus, TEXT.noCart);
   renderCartSummary();
 }

@@ -23,6 +23,7 @@ import {
   isCompleteCommerceAddress,
   refreshCart,
 } from "./cart.js";
+import { hasMountedWallets, updateWalletAmount } from "./wallet-groups.js";
 
 export function getShippingMethods(cart = state.cart) {
   return getShippingAddress(cart)?.available_shipping_methods || [];
@@ -91,18 +92,17 @@ export function getAmountWithShippingRate(shippingRate) {
   return money.amount - getSelectedShippingAmountCents() + shippingCents;
 }
 
-export async function previewWalletAmount(shippingRate) {
-  if (!state.elements || !shippingRate) {
+export const previewWalletAmount = async (shippingRate) => {
+  if (!hasMountedWallets() || !shippingRate) {
     return state.currentAmount;
   }
   const previewAmount = getAmountWithShippingRate(shippingRate);
   if (previewAmount === state.currentAmount) {
     return previewAmount;
   }
-  await state.elements.update({ amount: previewAmount });
-  state.currentAmount = previewAmount;
+  await updateWalletAmount(previewAmount);
   return previewAmount;
-}
+};
 
 /**
  * Save the wallet shipping address on the cart. The street is sent as one line:
@@ -203,8 +203,7 @@ export async function handleShippingRateChange(event) {
         throw new Error(TEXT.cartCurrencyChanged);
       }
       if (money.amount !== state.currentAmount) {
-        await state.elements.update({ amount: money.amount });
-        state.currentAmount = money.amount;
+        await updateWalletAmount(money.amount);
       }
     } else {
       await previewWalletAmount(event.shippingRate);
